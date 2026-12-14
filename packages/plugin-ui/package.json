@@ -1,6 +1,6 @@
 {
   "name": "@ams/plugin-ui",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "type": "module",
   "description": "AMS Client plugin: full-page AMS console (Gateway health / jobs / progress) + sidebar entry (M0.6)",
   "license": "MIT",
@@ -28,7 +28,7 @@
     }
   },
   "engines": {
-    "dsh": "0.2.1-rc.2"
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || ^0.3.0-rc.2"
   },
   "ams": {
     "pluginId": "ams.plugin.ui",

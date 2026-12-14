@@ -1,6 +1,6 @@
 {
   "name": "@ams/music-bundle",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "type": "module",
   "description": "AMS music profile bundle: inserts @ams/plugin-core (Host) and @ams/plugin-ui (Client) rows",
   "license": "MIT",
@@ -14,7 +14,7 @@
     }
   },
   "engines": {
-    "dsh": "0.2.1-rc.2"
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || ^0.3.0-rc.2"
   },
   "ams": {
     "kind": "bundle",

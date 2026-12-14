@@ -11,17 +11,41 @@
  *
  * The Gateway token never leaves this Host process.
  */
-import { readFileSync, writeFileSync, mkdirSync, existsSync, createWriteStream, readdirSync, statSync, renameSync, cpSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, createWriteStream, readdirSync, statSync, renameSync, cpSync, rmSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 function projectsRoot(home) { return join(home, 'projects') }
 function projectName(name) { const value = String(name || '').trim(); if (!value || value.length > 64 || /[\\/:*?"<>|]/.test(value) || value === 'imports') throw new Error('非法工程名'); return value }
-function listProjects(home) { const base=projectsRoot(home); const out=[]; let entries=[]; try{entries=readdirSync(base)}catch{return out}; for(const id of entries){ if(id==='imports'||id.startsWith('_'))continue; const dir=join(base,id); try{if(!statSync(dir).isDirectory())continue}catch{continue}; let meta=null; try{meta=JSON.parse(readFileSync(join(dir,'project.json'),'utf8'))}catch{continue}; out.push({id,name:meta.name||id,created_at:meta.created_at||'',updated_at:meta.updated_at||'',path:dir}) } return out }
+// `updated_at` 降序（最近改过的排前面）。原先直接按 `readdirSync` 的文件系统顺序返回，
+// 而 `/ams/api/projects` 与工具面都拿这个顺序直接展示——新建工程可能排到列表末尾，
+// 用户看到的是"刚建的工程不见了"。排序在数据侧做，两个消费方因此一致。
+function listProjects(home) { const base=projectsRoot(home); const out=[]; let entries=[]; try{entries=readdirSync(base)}catch{return out}; for(const id of entries){ if(id==='imports'||id.startsWith('_'))continue; const dir=join(base,id); try{if(!statSync(dir).isDirectory())continue}catch{continue}; let meta=null; try{meta=JSON.parse(readFileSync(join(dir,'project.json'),'utf8'))}catch{continue}; out.push({id,name:meta.name||id,created_at:meta.created_at||'',updated_at:meta.updated_at||'',path:dir}) } return out.sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at))) }
 function createProject(home,name) { const clean=projectName(name); const base=projectsRoot(home); mkdirSync(base,{recursive:true}); const id='p_'+Date.now().toString(36); const dir=join(base,id); for(const sub of ['assets','mix','reports','exports'])mkdirSync(join(dir,sub),{recursive:true}); const now=new Date().toISOString(); const meta={schema:'ams.project/1',id,name:clean,created_at:now,updated_at:now,assets:[],steps:[],outputs:[]}; writeFileSync(join(dir,'project.json'),JSON.stringify(meta,null,2),'utf8'); return {id,name:clean,path:dir} }
 function projectDir(home,id) { const clean=String(id||''); if(!clean||clean.includes('/')||clean.includes('\\')||clean==='imports')throw new Error('非法工程 id'); const dir=join(projectsRoot(home),clean); if(!existsSync(dir))throw new Error('工程不存在'); return dir }
-function readProject(home,id) { return JSON.parse(readFileSync(join(projectDir(home,id),'project.json'),'utf8')) }
+/**
+ * 读取工程元数据。
+ *
+ * `project.json` 是磁盘上的用户可见文件，可能被手工改坏 / 写到一半断电，所以这里给
+ * 结构化诊断而不是让裸 `SyntaxError` 冒出去：
+ *   - 文件不存在 / 工程不存在 → 原样抛（调用方按 404 处理）
+ *   - JSON 解析失败 → 抛带 `code: 'PROJECT_CORRUPT'` 的错误，附文件路径与修复提示。
+ *     调用方据此可以区分「工程不存在」和「工程坏了」，前者 404、后者 500。
+ */
+function readProject(home,id) {
+  const dir = projectDir(home, id)
+  const file = join(dir, 'project.json')
+  let text
+  try { text = readFileSync(file, 'utf8') }
+  catch (error) { throw error }
+  try { return JSON.parse(text) }
+  catch (error) {
+    const err = new Error('工程元数据损坏（不是合法 JSON）：' + file + ' —— ' + String(error && error.message ? error.message : error))
+    err.code = 'PROJECT_CORRUPT'
+    throw err
+  }
+}
 function trashProject(home,id,moveToTrash) { moveToTrash(projectDir(home,id),'projects') }
 function exportProject(home,id,tarExe) { const dir=projectDir(home,id); const out=join(home,'exports','projects'); mkdirSync(out,{recursive:true}); const target=join(out,id+'-'+Date.now()+'.zip'); const r=spawnSync(tarExe(),['-a','-c','-f',target,'-C',dir,'.'],{windowsHide:true,encoding:'utf8'}); if(r.status!==0)throw new Error('打包失败：'+String(r.stderr||'').slice(0,300)); return target }
 function appendProjectStep(home,id,job) { if(!id)return; const dir=projectDir(home,id); const file=join(dir,'project.json'); const meta=JSON.parse(readFileSync(file,'utf8')); const steps=Array.isArray(meta.steps)?meta.steps:[]; const step={job_id:job.id,type:job.type,status:job.status||'queued',params:job.params||{},created_at:job.created_at||new Date().toISOString()}; const i=steps.findIndex(x=>x.job_id===job.id); if(i>=0)steps[i]=Object.assign({},steps[i],step); else steps.push(step); meta.steps=steps; meta.updated_at=new Date().toISOString(); writeFileSync(file,JSON.stringify(meta,null,2),'utf8') }
@@ -70,14 +94,196 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 /** In-memory browser sessions: token -> { createdAt, expiresAt, lastSeen }. */
 const sessions = new Map()
 
-/** Resolve the AMS data root from the kernel's own DSH_HOME or executable path. */
+/**
+ * 探测出来的 AMS_HOME 缓存（`null` = 尚未探测）。
+ *
+ * 注册表探测要 `spawnSync reg.exe`（实测约 32 ms/次），而 `resolveAmsHome()` 在本文件
+ * 有 33 处调用点。不缓存的话一次 `music_*` 工具请求会白烧数百毫秒 Host 时间。
+ * 显式 `AMS_HOME` 环境变量不经过缓存，保持可热改。
+ * @type {string | null}
+ */
+let AMS_HOME_CACHE = null
+
+/**
+ * Resolve the AMS data root (AMS_HOME).
+ *
+ * AMS_HOME is the install-root `data/` directory, never a DSH home: the launcher
+ * (`ams_home()` in `launcher/src-tauri/src/lib.rs`) resolves it as
+ * `<install-root>/data` and routes every child temp/cache directory beneath it.
+ * `runtime/ports.json`, `config/runtime.json`, `voices/`, `datasets/` and
+ * `projects/` all live there.
+ *
+ * The launcher's `installed_data_dir()` recognizes a packaged install by a
+ * sibling `uninstall.exe` next to the running executable and then uses
+ * `<exe-dir>/data`; `<AMS_HOME>/.ams-home.json` records ownership.
+ *
+ * Resolution order:
+ *  1. an explicit AMS_HOME, which is how a development/standalone launch points
+ *     the plugin at an alternate data root;
+ *  2. `<install-root>/data` when the running Harness sits in an AMS install tree
+ *     (a sibling `uninstall.exe`, or an existing `data/.ams-home.json`);
+ *  3. the install tree recorded by a running Kernel or Gateway
+ *     (`data/runtime/kernel.json` names its own home and `ports.json` its
+ *     token file), so a Harness launched with an explicit data root still
+ *     resolves it;
+ *  4. the Windows uninstall entry the installer writes, whose
+ *     `InstallLocation` is the install root — this is the only reliable way for
+ *     a stock Desktop launch on another drive to find the install;
+ *  5. `%LOCALAPPDATA%/AMS-Studio` as the last resort, so a plain DSH Desktop
+ *     launch never resolves to a drive root.
+ *
+ * The previous implementation derived the root from `DSH_HOME` (giving
+ * `<parent-of-.dsh>`) or `dirname(dirname(process.execPath))` (giving `D:\` for
+ * the Desktop build), both of which pointed at unrelated directories.
+ */
 function resolveAmsHome() {
-  const dshHome = process.env.DSH_HOME
-  if (typeof dshHome === 'string' && dshHome.trim() !== '') {
-    const normalized = dshHome.trim()
-    return dirname(dirname(normalized))
+  // 结果缓存：注册表探测要 spawnSync reg.exe（实测约 32 ms/次），而本文件有 33 处
+  // 调用点、单次工具请求可能触发多次——不缓存会让一次 API 调用白烧数百毫秒 Host 时间。
+  // 显式 AMS_HOME 仍每次现读（环境变量可能在运行中被改），缓存只覆盖"探测出来的路径"。
+  const explicit = process.env.AMS_HOME
+  if (typeof explicit === 'string' && explicit.trim() !== '') return explicit.trim()
+  if (AMS_HOME_CACHE !== null) return AMS_HOME_CACHE
+
+  const installRoot = dirname(dirname(process.execPath))
+  const installData = join(installRoot, 'data')
+  if (existsSync(join(installRoot, 'uninstall.exe')) || existsSync(join(installData, '.ams-home.json'))) {
+    AMS_HOME_CACHE = installData
+    return AMS_HOME_CACHE
   }
-  return dirname(dirname(process.execPath))
+
+  const recorded = recordedAmsHome()
+  if (recorded !== null) {
+    AMS_HOME_CACHE = recorded
+    return AMS_HOME_CACHE
+  }
+
+  const registry = registryAmsHome()
+  if (registry !== null) {
+    AMS_HOME_CACHE = registry
+    return AMS_HOME_CACHE
+  }
+
+  // 兜底路径也缓存（它同样不便宜：LOCALAPPDATA 读 + existsSync 链）；
+  // 但只缓存"安装确实不存在"这一结论，安装后需重启 Kernel 才会被重新探测。
+  const localAppData = process.env.LOCALAPPDATA
+  if (typeof localAppData === 'string' && localAppData.trim() !== '') {
+    AMS_HOME_CACHE = join(localAppData.trim(), 'AMS-Studio')
+    return AMS_HOME_CACHE
+  }
+  AMS_HOME_CACHE = join(installRoot, 'data')
+  return AMS_HOME_CACHE
+}
+
+/**
+ * Read the install root from the Windows uninstall entry the installer writes.
+ *
+ * The installer registers the product under the per-user uninstall key with an
+ * `InstallLocation` pointing at `<install-root>`; `<install-root>/data` is then
+ * the AMS data root. This is the only discovery path that works when the Harness
+ * runs from an unrelated directory (a stock Desktop launch), because nothing
+ * inside the Harness tree records the install location.
+ *
+ * The subkey and display name are CJK text. `reg.exe` writes its output in the
+ * console code page (GBK on a Chinese Windows), so the child output is captured
+ * as a Buffer and decoded explicitly; decoding with `encoding: 'utf8'` mangles
+ * the path. Discovery then walks the `InstallLocation` values and accepts the
+ * first tree that carries an `ams-home/1` marker instead of matching the
+ * product name, so other locales and renamed products still resolve.
+ *
+ * @returns the install tree's data root, or null when no entry or marker matches.
+ */
+function registryAmsHome() {
+  if (process.platform !== 'win32') return null
+  const keys = [
+    'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+    'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+    'HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+  ]
+  const seen = new Set()
+  const decode = (buffer) => {
+    if (typeof buffer === 'string') return buffer
+    for (const encoding of ['gb18030', 'gbk', 'utf-8']) {
+      try { return new TextDecoder(encoding).decode(buffer) } catch { /* try the next one */ }
+    }
+    return Buffer.from(buffer).toString('latin1')
+  }
+  for (const key of keys) {
+    let listing
+    try { listing = decode(spawnSync('reg.exe', ['query', key, '/s', '/v', 'InstallLocation'], { windowsHide: true }).stdout) } catch { continue }
+    let current = null
+    for (const line of String(listing).split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (/^HKEY_/i.test(trimmed) && /\\Uninstall\\/i.test(trimmed)) { current = trimmed; continue }
+      const valueMatch = /InstallLocation\s+REG_[A-Z_]+\s+(.+)$/.exec(trimmed)
+      if (!valueMatch || current === null) continue
+      const installRoot = valueMatch[1].trim().replace(/^"|"$/g, '')
+      if (installRoot === '' || seen.has(installRoot.toLowerCase())) continue
+      seen.add(installRoot.toLowerCase())
+      const data = join(installRoot, 'data')
+      try {
+        const marker = JSON.parse(readFileSync(join(data, '.ams-home.json'), 'utf8'))
+        if (marker && marker.schema === 'ams-home/1') return data
+      } catch { /* not an AMS home */ }
+    }
+  }
+  return null
+}
+
+/**
+ * Read the install tree a running AMS Kernel recorded for itself.
+ *
+ * `data/runtime/kernel.json` is written by the launcher when it starts the
+ * Kernel. It records `dsh_home` as `<AMS_HOME>/kernel/dsh`, and
+ * `data/runtime/ports.json` records `gateway.token_file` as
+ * `<AMS_HOME>/runtime/gateway.token`; both anchor the data root exactly. A
+ * Harness launched from outside the install (Desktop, a shell, another profile)
+ * can therefore still find the AMS data root.
+ *
+ * @returns the recorded data root, or null when nothing trustworthy is found.
+ */
+function recordedAmsHome() {
+  const candidates = []
+  const seen = new Set()
+  const visit = (value) => {
+    if (typeof value !== 'string' || value.trim() === '') return
+    const dir = value.trim()
+    for (const candidate of [dir, join(dir, 'data')]) {
+      const key = candidate.toLowerCase()
+      if (!seen.has(key)) { seen.add(key); candidates.push(candidate) }
+    }
+  }
+
+  const roots = []
+  const localAppData = process.env.LOCALAPPDATA
+  if (typeof localAppData === 'string' && localAppData.trim() !== '') {
+    roots.push(join(localAppData.trim(), 'AMS-Studio'))
+  }
+  roots.push(join(dirname(dirname(process.execPath)), 'data'))
+
+  for (const root of roots) {
+    let record
+    try { record = JSON.parse(readFileSync(join(root, 'runtime', 'kernel.json'), 'utf8')) } catch { continue }
+    if (!record || typeof record !== 'object') continue
+    // `dsh_home` is <AMS_HOME>/kernel/dsh, so strip the two known segments.
+    if (typeof record.dsh_home === 'string') visit(dirname(dirname(record.dsh_home)))
+    for (const field of ['ams_home', 'amsHome', 'home', 'data_dir', 'dataDir', 'install_root', 'installRoot']) {
+      visit(record[field])
+    }
+
+    let ports
+    try { ports = JSON.parse(readFileSync(join(root, 'runtime', 'ports.json'), 'utf8')) } catch { ports = undefined }
+    const tokenFile = ports?.gateway?.token_file
+    // `token_file` is <AMS_HOME>/runtime/gateway.token, so strip `runtime/<file>`.
+    if (typeof tokenFile === 'string' && tokenFile.trim() !== '') visit(dirname(dirname(tokenFile.trim())))
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const marker = JSON.parse(readFileSync(join(candidate, '.ams-home.json'), 'utf8'))
+      if (marker && marker.schema === 'ams-home/1') return candidate
+    } catch { /* not an AMS home */ }
+  }
+  return null
 }
 
 
@@ -354,13 +560,23 @@ async function saveUploadedFile(req, requestedName) {
   mkdirSync(dir, { recursive: true })
   const dest = join(dir, rawName)
   const out = createWriteStream(dest)
-  await new Promise((resolvePromise, reject) => {
-    req.on('error', reject)
-    out.on('error', reject)
-    out.on('finish', resolvePromise)
-    req.pipe(out)
-  })
-  return { path: dest, size: out.bytesWritten }
+  try {
+    await new Promise((resolvePromise, reject) => {
+      req.on('error', reject)
+      out.on('error', reject)
+      out.on('finish', resolvePromise)
+      req.pipe(out)
+    })
+    return { path: dest, size: out.bytesWritten }
+  } catch (error) {
+    // 上传中断（客户端断开 / 磁盘写失败）时不能留下孤儿文件：
+    // 原实现只 reject，半截文件和空的 imports/<id>/ 目录会永久留在 AMS data 里，
+    // 每次失败的上传都泄漏一份磁盘。这里连同目录一起清掉，再原样抛出。
+    try { out.destroy() } catch { /* 已关闭 */ }
+    try { rmSync(dest, { force: true }) } catch { /* 没写出来 */ }
+    try { rmSync(dir, { recursive: true, force: true }) } catch { /* 目录已不在 */ }
+    throw error
+  }
 }
 
 function connectionPath() {
@@ -1197,7 +1413,16 @@ export function apply(ctx) {
             const id = joined.slice('projects/detail/'.length); let meta = readProject(resolveAmsHome(), id); let jobs = []
             try { const value = await gatewayRequest('/jobs?project_id=' + encodeURIComponent(id) + '&limit=100'); jobs = Array.isArray(value.data) ? value.data : []; for (const job of jobs) appendProjectStep(resolveAmsHome(), id, job); meta = readProject(resolveAmsHome(), id) } catch { /* no jobs */ }
             sendJson(res, 200, { ok: true, data: { project: meta, jobs } })
-          } catch (error) { sendJson(res, 404, { ok: false, error: { code: 'PROJECT_DETAIL_ERROR', message: String(error && error.message ? error.message : error) } }) }
+          } catch (error) {
+            // 区分「工程不存在」（404）与「工程元数据损坏」（500）：后者是服务端数据问题，
+            // 报 404 会让用户以为工程被删了，从而不敢去修 project.json。
+            const corrupt = error && error.code === 'PROJECT_CORRUPT'
+            sendJson(res, corrupt ? 500 : 404, { ok: false, error: {
+              code: corrupt ? 'PROJECT_CORRUPT' : 'PROJECT_DETAIL_ERROR',
+              message: String(error && error.message ? error.message : error),
+              ...(corrupt ? { hint: '修复该工程的 project.json（或用 projects-import 重新导入），不要直接删除目录' } : {}),
+            } })
+          }
           return
         }
         if (joined === 'projects-import' && req.method === 'POST') {
